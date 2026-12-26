@@ -689,14 +689,19 @@ const CLASH_PLAYERS = [
   { tag: '2UG999JGJ', label: 'Cuenta: Shiotta' },
   { tag: 'VRCPRJ9PC', label: 'Cuenta: Mario' }
 ];
-const CLASH_CHECK_INTERVAL_MS = 5 * 60 * 1000; // Cada 5 minutos
-const CLASH_COOLDOWN_MS = 60 * 60 * 1000;      // 1 hora sin volver a avisar
+const CLASH_CHECK_INTERVAL_MS = 5 * 60 * 1000;        // Cada 5 minutos
+const CLASH_COOLDOWN_MS = 90 * 60 * 1000;             // 1 hora y media sin volver a avisar
+const TELEGRAM_POLL_INTERVAL_MS = 5 * 1000;          // Revisar /rc cada 5 segundos
 
 let clashSchedulerStarted = false;
 let clashCheckRunning = false;
 let clashCooldownUntil = 0;
 let clashJustExitedCooldown = false;
 const clashLastBattleByTag = new Map();
+
+let telegramPollingStarted = false;
+let telegramPollingRunning = false;
+let telegramUpdateOffset = 0;
 
 function fetchClashBattleLog(tag) {
   return new Promise((resolve, reject) => {
@@ -733,6 +738,82 @@ function fetchClashBattleLog(tag) {
   });
 }
 
+function fetchTelegramUpdates(offset) {
+  return new Promise((resolve, reject) => {
+    const query = offset ? `?offset=${offset}&timeout=0` : '?timeout=0';
+    const req = https.request({
+      hostname: 'api.telegram.org',
+      port: 443,
+      path: `/bot${TELEGRAM_BOT_TOKEN}/getUpdates${query}`,
+      method: 'GET'
+    }, (res) => {
+      let body = '';
+      res.on('data', chunk => body += chunk);
+      res.on('end', () => {
+        if (res.statusCode !== 200) {
+          return reject(new Error(`Telegram getUpdates HTTP ${res.statusCode}: ${body.slice(0, 200)}`));
+        }
+        try {
+          resolve(JSON.parse(body));
+        } catch (err) {
+          reject(new Error(`Error parseando JSON de Telegram: ${err.message}`));
+        }
+      });
+    });
+
+    req.setTimeout(15000, () => req.destroy(new Error('Telegram getUpdates timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function resetClashCooldown(source = 'manual') {
+  clashCooldownUntil = 0;
+  clashJustExitedCooldown = true;
+  console.log(`[${timestamp()}] [CLASH] Cooldown reiniciado (${source}).`);
+}
+
+async function pollTelegramCommands() {
+  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_LAURA_ID || telegramPollingRunning) return;
+  telegramPollingRunning = true;
+  try {
+    const data = await fetchTelegramUpdates(telegramUpdateOffset);
+    if (!data?.ok || !Array.isArray(data.result)) return;
+
+    for (const update of data.result) {
+      telegramUpdateOffset = Math.max(telegramUpdateOffset, Number(update.update_id) + 1);
+      const msg = update.message;
+      if (!msg || typeof msg.text !== 'string') continue;
+
+      const chatId = String(msg.chat?.id ?? '');
+      const senderId = String(msg.from?.id ?? '');
+      const expectedId = String(TELEGRAM_LAURA_ID);
+
+      // Solo tú (tu chat privado en Telegram)
+      if (chatId !== expectedId || (senderId && senderId !== expectedId)) continue;
+
+      const command = msg.text.trim().split(/\s+/)[0].toLowerCase();
+      if (command === '/rc' || command === 'rc') {
+        resetClashCooldown('telegram /rc');
+        sendTelegramAlert('Cooldown de Clash reiniciado. Volveré a avisarte en la próxima partida nueva.');
+      }
+    }
+  } catch (error) {
+    console.error(`[${timestamp()}] [TELEGRAM-CMD] Error leyendo /rc:`, error.message);
+  } finally {
+    telegramPollingRunning = false;
+  }
+}
+
+function startTelegramCommandListener() {
+  if (telegramPollingStarted) return;
+  telegramPollingStarted = true;
+  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_LAURA_ID) return;
+
+  pollTelegramCommands();
+  setInterval(pollTelegramCommands, TELEGRAM_POLL_INTERVAL_MS);
+}
+
 async function checkClashRoyaleActivity() {
   if (!CLASH_API_TOKEN || clashCheckRunning) return;
 
@@ -748,7 +829,7 @@ async function checkClashRoyaleActivity() {
       const latestBattleTime = battles[0].battleTime;
       const previousBattleTime = clashLastBattleByTag.get(player.tag);
 
-      // Primera lectura o re-sincronización al terminar la pausa: solo guarda estado
+      // Primera lectura o re-sincronización tras cooldown / /rc: solo guarda estado
       if (!previousBattleTime || clashJustExitedCooldown) {
         if (latestBattleTime) clashLastBattleByTag.set(player.tag, latestBattleTime);
         continue;
@@ -769,8 +850,8 @@ async function checkClashRoyaleActivity() {
     if (!inCooldown && triggeredAccounts.length > 0) {
       clashCooldownUntil = Date.now() + CLASH_COOLDOWN_MS;
       const accountsText = triggeredAccounts.join(' / ');
-      sendTelegramAlert(`Tu esposo está en el Clash - ${accountsText}`);
-      console.log(`[${timestamp()}] [CLASH] Nueva partida detectada (${accountsText}). Alerta enviada por Telegram (pausa de 1 hora).`);
+      sendTelegramAlert(`Tu esposo está en el Clash - ${accountsText} (Recuerda reiniciar el cooldown)`);
+      console.log(`[${timestamp()}] [CLASH] Nueva partida detectada (${accountsText}). Alerta enviada por Telegram (pausa de 90 min).`);
     }
   } catch (error) {
     console.error(`[${timestamp()}] [CLASH] Error revisando partidas:`, error.message);
@@ -783,12 +864,14 @@ function startClashRoyaleScheduler() {
   if (clashSchedulerStarted) return;
   clashSchedulerStarted = true;
 
+  startTelegramCommandListener();
+
   if (!CLASH_API_TOKEN) {
     console.warn('[CLASH] ⚠️ Falta CLASH_API_TOKEN en las variables de entorno. Monitor desactivado.');
     return;
   }
 
-  console.log('⚔️ Clash Royale monitor enabled (every 5 min, 1h cooldown)');
+  console.log('⚔️ Clash Royale monitor enabled (every 5 min, 90m cooldown)');
   checkClashRoyaleActivity();
   setInterval(() => {
     if (clashCooldownUntil > 0 && Date.now() >= clashCooldownUntil) {
