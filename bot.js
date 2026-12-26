@@ -683,17 +683,19 @@ function startRoutineScheduler() {
 // CLASH ROYALE MONITOR (SOLO TELEGRAM)
 // ========================================
 const CLASH_API_TOKEN = process.env.CLASH_API_TOKEN;
-// Por defecto usa el proxy de RoyaleAPI (ideal para Render, que cambia de IP).
-// Si tienes IP fija, puedes definir CLASH_API_BASE_URL=https://api.clashroyale.com/v1
 const CLASH_API_BASE_URL = (process.env.CLASH_API_BASE_URL || 'https://proxy.royaleapi.dev/v1').replace(/\/$/, '');
 
-const CLASH_PLAYER_TAGS = ['2UG999JGJ', 'VRCPRJ9PC'];
+const CLASH_PLAYERS = [
+  { tag: '2UG999JGJ', label: 'Cuenta: Shiotta' },
+  { tag: 'VRCPRJ9PC', label: 'Cuenta: Mario' }
+];
 const CLASH_CHECK_INTERVAL_MS = 5 * 60 * 1000; // Cada 5 minutos
 const CLASH_COOLDOWN_MS = 60 * 60 * 1000;      // 1 hora sin volver a avisar
 
 let clashSchedulerStarted = false;
 let clashCheckRunning = false;
 let clashCooldownUntil = 0;
+let clashJustExitedCooldown = false;
 const clashLastBattleByTag = new Map();
 
 function fetchClashBattleLog(tag) {
@@ -734,36 +736,41 @@ function fetchClashBattleLog(tag) {
 async function checkClashRoyaleActivity() {
   if (!CLASH_API_TOKEN || clashCheckRunning) return;
 
-  // Si ya avisó hace menos de 1 hora, omite la revisión hasta que pase el cooldown
-  if (Date.now() < clashCooldownUntil) return;
-
   clashCheckRunning = true;
   try {
-    let detectedNewBattle = false;
+    const inCooldown = Date.now() < clashCooldownUntil;
+    const triggeredAccounts = [];
 
-    for (const tag of CLASH_PLAYER_TAGS) {
-      const battles = await fetchClashBattleLog(tag);
+    for (const player of CLASH_PLAYERS) {
+      const battles = await fetchClashBattleLog(player.tag);
       if (!Array.isArray(battles) || battles.length === 0) continue;
 
       const latestBattleTime = battles[0].battleTime;
-      const previousBattleTime = clashLastBattleByTag.get(tag);
+      const previousBattleTime = clashLastBattleByTag.get(player.tag);
 
-      // Primera vez que arranca el bot: solo guarda la última partida para no dar falsos positivos
-      if (!previousBattleTime) {
-        clashLastBattleByTag.set(tag, latestBattleTime);
+      // Primera lectura o re-sincronización al terminar la pausa: solo guarda estado
+      if (!previousBattleTime || clashJustExitedCooldown) {
+        if (latestBattleTime) clashLastBattleByTag.set(player.tag, latestBattleTime);
         continue;
       }
 
       if (latestBattleTime && latestBattleTime !== previousBattleTime) {
-        clashLastBattleByTag.set(tag, latestBattleTime);
-        detectedNewBattle = true;
+        clashLastBattleByTag.set(player.tag, latestBattleTime);
+        if (!inCooldown) {
+          triggeredAccounts.push(player.label);
+        }
       }
     }
 
-    if (detectedNewBattle) {
+    if (clashJustExitedCooldown) {
+      clashJustExitedCooldown = false;
+    }
+
+    if (!inCooldown && triggeredAccounts.length > 0) {
       clashCooldownUntil = Date.now() + CLASH_COOLDOWN_MS;
-      sendTelegramAlert('Tu esposo está en el Clash');
-      console.log(`[${timestamp()}] [CLASH] Nueva partida detectada. Alerta enviada por Telegram (pausa de 1 hora).`);
+      const accountsText = triggeredAccounts.join(' / ');
+      sendTelegramAlert(`Tu esposo está en el Clash - ${accountsText}`);
+      console.log(`[${timestamp()}] [CLASH] Nueva partida detectada (${accountsText}). Alerta enviada por Telegram (pausa de 1 hora).`);
     }
   } catch (error) {
     console.error(`[${timestamp()}] [CLASH] Error revisando partidas:`, error.message);
@@ -782,9 +789,14 @@ function startClashRoyaleScheduler() {
   }
 
   console.log('⚔️ Clash Royale monitor enabled (every 5 min, 1h cooldown)');
-  // Primera lectura para guardar el estado base sin enviar alerta
   checkClashRoyaleActivity();
-  setInterval(checkClashRoyaleActivity, CLASH_CHECK_INTERVAL_MS);
+  setInterval(() => {
+    if (clashCooldownUntil > 0 && Date.now() >= clashCooldownUntil) {
+      clashCooldownUntil = 0;
+      clashJustExitedCooldown = true;
+    }
+    checkClashRoyaleActivity();
+  }, CLASH_CHECK_INTERVAL_MS);
 }
 // ========================================
 // INTERACCIONES
