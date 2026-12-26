@@ -679,7 +679,113 @@ function startRoutineScheduler() {
     setInterval(checkRoutineTasks, 60 * 1000);
   }, msUntilNextMinute);
 }
+// ========================================
+// CLASH ROYALE MONITOR (SOLO TELEGRAM)
+// ========================================
+const CLASH_API_TOKEN = process.env.CLASH_API_TOKEN;
+// Por defecto usa el proxy de RoyaleAPI (ideal para Render, que cambia de IP).
+// Si tienes IP fija, puedes definir CLASH_API_BASE_URL=https://api.clashroyale.com/v1
+const CLASH_API_BASE_URL = (process.env.CLASH_API_BASE_URL || 'https://proxy.royaleapi.dev/v1').replace(/\/$/, '');
 
+const CLASH_PLAYER_TAGS = ['2UG999JGJ', 'VRCPRJ9PC'];
+const CLASH_CHECK_INTERVAL_MS = 5 * 60 * 1000; // Cada 5 minutos
+const CLASH_COOLDOWN_MS = 60 * 60 * 1000;      // 1 hora sin volver a avisar
+
+let clashSchedulerStarted = false;
+let clashCheckRunning = false;
+let clashCooldownUntil = 0;
+const clashLastBattleByTag = new Map();
+
+function fetchClashBattleLog(tag) {
+  return new Promise((resolve, reject) => {
+    const encodedTag = encodeURIComponent(`#${tag.replace(/^#/, '')}`);
+    const url = new URL(`${CLASH_API_BASE_URL}/players/${encodedTag}/battlelog`);
+
+    const req = https.request({
+      hostname: url.hostname,
+      port: 443,
+      path: `${url.pathname}${url.search}`,
+      method: 'GET',
+      headers: {
+        'Authorization': `Bearer ${CLASH_API_TOKEN}`,
+        'Accept': 'application/json'
+      }
+    }, (res) => {
+      let body = '';
+      res.on('data', chunk => body += chunk);
+      res.on('end', () => {
+        if (res.statusCode !== 200) {
+          return reject(new Error(`Clash API HTTP ${res.statusCode}: ${body.slice(0, 200)}`));
+        }
+        try {
+          resolve(JSON.parse(body));
+        } catch (err) {
+          reject(new Error(`Error parseando JSON de Clash API: ${err.message}`));
+        }
+      });
+    });
+
+    req.setTimeout(15000, () => req.destroy(new Error('Clash API timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function checkClashRoyaleActivity() {
+  if (!CLASH_API_TOKEN || clashCheckRunning) return;
+
+  // Si ya avisó hace menos de 1 hora, omite la revisión hasta que pase el cooldown
+  if (Date.now() < clashCooldownUntil) return;
+
+  clashCheckRunning = true;
+  try {
+    let detectedNewBattle = false;
+
+    for (const tag of CLASH_PLAYER_TAGS) {
+      const battles = await fetchClashBattleLog(tag);
+      if (!Array.isArray(battles) || battles.length === 0) continue;
+
+      const latestBattleTime = battles[0].battleTime;
+      const previousBattleTime = clashLastBattleByTag.get(tag);
+
+      // Primera vez que arranca el bot: solo guarda la última partida para no dar falsos positivos
+      if (!previousBattleTime) {
+        clashLastBattleByTag.set(tag, latestBattleTime);
+        continue;
+      }
+
+      if (latestBattleTime && latestBattleTime !== previousBattleTime) {
+        clashLastBattleByTag.set(tag, latestBattleTime);
+        detectedNewBattle = true;
+      }
+    }
+
+    if (detectedNewBattle) {
+      clashCooldownUntil = Date.now() + CLASH_COOLDOWN_MS;
+      sendTelegramAlert('Tu esposo está en el Clash');
+      console.log(`[${timestamp()}] [CLASH] Nueva partida detectada. Alerta enviada por Telegram (pausa de 1 hora).`);
+    }
+  } catch (error) {
+    console.error(`[${timestamp()}] [CLASH] Error revisando partidas:`, error.message);
+  } finally {
+    clashCheckRunning = false;
+  }
+}
+
+function startClashRoyaleScheduler() {
+  if (clashSchedulerStarted) return;
+  clashSchedulerStarted = true;
+
+  if (!CLASH_API_TOKEN) {
+    console.warn('[CLASH] ⚠️ Falta CLASH_API_TOKEN en las variables de entorno. Monitor desactivado.');
+    return;
+  }
+
+  console.log('⚔️ Clash Royale monitor enabled (every 5 min, 1h cooldown)');
+  // Primera lectura para guardar el estado base sin enviar alerta
+  checkClashRoyaleActivity();
+  setInterval(checkClashRoyaleActivity, CLASH_CHECK_INTERVAL_MS);
+}
 // ========================================
 // INTERACCIONES
 // ========================================
@@ -767,6 +873,7 @@ async function startBot() {
   // 1. Iniciar tareas programadas de manera inmediata
   startWeatherScheduler();
   startRoutineScheduler();
+  startClashRoyaleScheduler();
 
   // 2. Bucle infinito para loguear en Discord (sin bloquear el resto del bot)
   const connectDiscord = async () => {
