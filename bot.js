@@ -689,7 +689,7 @@ const CLASH_PLAYERS = [
   { tag: '2UG999JGJ', label: 'Cuenta: Shiotta' },
   { tag: 'VRCPRJ9PC', label: 'Cuenta: Mario' }
 ];
-const CLASH_CHECK_INTERVAL_MS = 5 * 60 * 1000;        // Cada 5 minutos
+const CLASH_CHECK_INTERVAL_MS = 1 * 60 * 1000;        // Cada 1 minuto
 const CLASH_COOLDOWN_MS = 90 * 60 * 1000;             // 1 hora y media sin volver a avisar
 const TELEGRAM_POLL_INTERVAL_MS = 5 * 1000;          // Revisar /rc cada 5 segundos
 
